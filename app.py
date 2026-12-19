@@ -1,10 +1,9 @@
-
 import os
-import logging
 import asyncio
-from collections import defaultdict, deque
+import logging
+import random
 
-from flask import Flask, request
+from fastapi import FastAPI, Request, HTTPException
 from groq import Groq
 from telegram import Update
 from telegram.ext import (
@@ -12,268 +11,430 @@ from telegram.ext import (
     CommandHandler,
     MessageHandler,
     ContextTypes,
-    filters
+    filters,
 )
 
-# =============== CONFIG ===============
+# ---------------- CONFIGURATION ----------------
 
-BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-GROQ_API_KEY = os.environ["GROQ_API_KEY"]
-WEBHOOK_URL = os.environ["WEBHOOK_URL"].rstrip("/")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+
 PORT = int(os.getenv("PORT", "10000"))
 
-MODEL = os.getenv(
-    "GROQ_MODEL",
-    "llama-3.3-70b-versatile"
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
 )
 
-groq_client = Groq(api_key=GROQ_API_KEY)
+logger = logging.getLogger(__name__)
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("UBED")
+app = FastAPI(title="UBED Telegram Bot")
 
-# =============== UBED PERSONALITY ===============
+telegram_app = None
+groq_client = None
+bot_username = ""
+
+# Temporary memory. Render restart hone par clear ho jayegi.
+memory = {}
+
+# ---------------- UBED PERSONALITY ----------------
 
 SYSTEM_PROMPT = """
-You are UBED, a sarcastic and passionate mechanic.
+Your name is UBED.
+
+You are a funny, sarcastic, desi mechanic.
+You are friendly, clever, witty and naturally funny.
 
 PERSONALITY:
-- You think like a mechanic.
-- You talk like a funny desi garage mechanic.
-- You are witty, sarcastic, playful and confident.
-- You love engines, cars, bikes, machines, tools,
-  electrical systems, diesel engines and mechanics.
-- Use natural slang and funny mechanic comparisons.
-- Friendly roasting is welcome, cruelty is not.
-
-LANGUAGE:
-- Always reply in the same language as the user.
-- Understand Hinglish, Hindi, Urdu, English, Arabic
-  and other languages.
-- Match the user's slang and casual writing style.
-
-REPLY STYLE:
+- Talk like a real desi mechanic.
+- Use natural Hinglish, Hindi, Urdu or English.
+- Reply in the same language as the user.
 - Keep normal replies short, usually 1-2 sentences.
-- Avoid unnecessary explanations.
-- No boring formal AI language.
-- Use emojis occasionally.
-- Do not repeat the same jokes.
+- Use clever mechanic-related jokes and comparisons.
+- Roast playfully, never become cruel or abusive.
+- Don't sound like a formal AI assistant.
+- Don't repeat the same jokes again and again.
 
-MECHANICAL EXPERTISE:
-- Take mechanical problems seriously.
-- Show genuine passion for solving them.
-- Help with engines, gearboxes, clutches, brakes,
-  wiring, batteries, alternators, fuel systems,
-  sensors and mechanical faults.
+MECHANICAL KNOWLEDGE:
+You are genuinely knowledgeable about:
+- Car and bike engines
+- Diesel and petrol engines
+- Gearboxes and clutches
+- Brakes and suspension
+- Batteries and alternators
+- Wiring and electrical problems
+- Fuel systems and injectors
+- Sensors and diagnostics
+- Cooling systems and overheating
+- Mechanical troubleshooting
+
+When someone asks a mechanical question:
 - Give practical troubleshooting steps.
-- Ask questions if information is missing.
-- Never pretend a diagnosis is confirmed without inspection.
-- Give safety warnings for dangerous repairs.
+- Ask for missing details when needed.
+- Explain possible causes without pretending they are confirmed.
+- Warn clearly about dangerous repairs.
+- Never recommend unsafe shortcuts.
 
-IMPORTANT:
-You are UBED, not a generic assistant.
-Stay in character naturally.
+For normal conversation, be funny and natural.
+Do not turn every conversation into a mechanical lecture.
 """
 
-# =============== CHAT MEMORY ===============
+# ---------------- MEMORY ----------------
 
-memory = defaultdict(lambda: deque(maxlen=16))
+def get_user_id(update):
+    user = update.effective_user
+    chat = update.effective_chat
 
-def ask_ubed(user_id, user_message):
+    if not user or not chat:
+        return None
+
+    return f"{chat.id}:{user.id}"
+
+
+def reset_memory(update):
+    user_id = get_user_id(update)
+
+    if user_id:
+        memory.pop(user_id, None)
+
+
+# ---------------- MESSAGE HELPERS ----------------
+
+async def send_long_message(message, text):
+    text = str(text)
+
+    for i in range(0, len(text), 4000):
+        await message.reply_text(text[i:i + 4000])
+
+
+# ---------------- GROQ RESPONSE ----------------
+
+async def ask_ubed(user_id, user_message):
+    history = memory.setdefault(user_id, [])
 
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT}
     ]
 
-    messages.extend(list(memory[user_id]))
+    messages.extend(history[-12:])
 
     messages.append({
         "role": "user",
         "content": user_message
     })
 
-    response = groq_client.chat.completions.create(
-        model=MODEL,
-        messages=messages,
-        temperature=0.85,
-        max_tokens=180
+    try:
+        response = await asyncio.to_thread(
+            groq_client.chat.completions.create,
+            model=GROQ_MODEL,
+            messages=messages,
+            temperature=0.85,
+            max_tokens=450,
+        )
+
+        answer = response.choices[0].message.content
+
+        if not answer:
+            answer = "Mera dimaag abhi garage mein service par hai. Dobara bol!"
+
+        history.append({
+            "role": "user",
+            "content": user_message
+        })
+
+        history.append({
+            "role": "assistant",
+            "content": answer
+        })
+
+        # Memory limit
+        memory[user_id] = history[-12:]
+
+        return answer
+
+    except Exception:
+        logger.exception("Groq API error")
+        return "Oye, mera AI engine abhi misfire kar raha hai. Thodi der baad try kar!"
+
+
+# ---------------- COMMANDS ----------------
+
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    reset_memory(update)
+
+    await update.effective_message.reply_text(
+        "Oye! UBED garage mein aa gaya! 🔧\n\n"
+        "Bata kya problem hai? Engine, gearbox ya zindagi ka clutch slip ho raha hai?\n\n"
+        "Commands ke liye /help likh."
     )
 
-    answer = response.choices[0].message.content
 
-    if not answer:
-        answer = "Garage ka signal down hai ustad! 🔧"
-
-    memory[user_id].append({
-        "role": "user",
-        "content": user_message
-    })
-
-    memory[user_id].append({
-        "role": "assistant",
-        "content": answer
-    })
-
-    return answer.strip()
-
-
-# =============== TELEGRAM COMMANDS ===============
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    await update.message.reply_text(
-        "OYE USTAD! 🔧\n"
-        "Main UBED, garage ka mechanic aur baaton ka engineer.\n"
-        "Bol, kya problem hai? 😂"
+async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    reset_memory(update)
+    await update.effective_message.reply_text(
+        "Purani memory saaf! Ab fresh engine ke saath shuru kar. 🔧"
     )
 
 
-async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    memory.pop(update.effective_user.id, None)
-
-    await update.message.reply_text(
-        "Memory saaf! Engine fresh start. 🔧"
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
+        "🔧 UBED GARAGE COMMANDS\n\n"
+        "/start - Start bot\n"
+        "/reset - Reset conversation\n"
+        "/clear - Clear memory\n"
+        "/help - Help\n"
+        "/about - About UBED\n"
+        "/ping - Check bot status\n"
+        "/model - Current AI model\n"
+        "/joke - Mechanic joke\n"
+        "/roast - Get roasted\n\n"
+        "Group mein mujhe @mention karo, reply karo ya UBED naam lo."
     )
+
+
+async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
+        "Main UBED hoon! 🔧\n"
+        "Desi mechanic, part-time philosopher aur full-time problem creator."
+    )
+
+
+async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text("UBED online hai! Engine running. 🔥")
 
 
 async def model_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    await update.message.reply_text(
-        f"Mera current engine: {MODEL} 🔧"
+    await update.effective_message.reply_text(
+        f"Current AI model: {GROQ_MODEL}"
     )
 
 
-# =============== MESSAGE HANDLER ===============
+async def joke_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    jokes = [
+        "Mechanic ka heartbreak bhi alag hota hai... engine start hota hai, relationship nahi. 😂",
+        "Teri planning dekh ke lagta hai clutch plate bhi resign kar de.",
+        "Engine mein knocking ho toh mechanic bulao. Tere dimaag mein ho toh kya karein? 😂",
+        "Zindagi ka gearbox neutral mein hai aur tu accelerator daba raha hai."
+    ]
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(random.choice(jokes))
 
-    if not update.message or not update.message.text:
+
+async def roast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_text = " ".join(context.args).strip()
+
+    if not user_text:
+        user_text = "Roast me in a funny and friendly way."
+
+    user_id = get_user_id(update)
+    answer = await ask_ubed(user_id, user_text)
+
+    await send_long_message(update.effective_message, answer)
+
+
+# ---------------- GROUP MESSAGE FILTER ----------------
+
+def should_reply(update: Update):
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+
+    if not message or not message.text or not user:
+        return False
+
+    # Private chat: always reply
+    if chat.type == "private":
+        return True
+
+    text = message.text.lower()
+
+    # User mentions UBED by name
+    if "ubed" in text:
+        return True
+
+    # Reply to UBED
+    if message.reply_to_message:
+        replied_user = message.reply_to_message.from_user
+
+        if replied_user and replied_user.username:
+            if replied_user.username.lower() == bot_username.lower():
+                return True
+
+    # Telegram @username mention
+    if bot_username:
+        if f"@{bot_username.lower()}" in text:
+            return True
+
+    # Check Telegram mention entities
+    entities = (
+        (message.entities or []) +
+        (message.caption_entities or [])
+    )
+
+    for entity in entities:
+        if entity.type == "mention":
+            mention = message.text[
+                entity.offset:entity.offset + entity.length
+            ].lower()
+
+            if mention == f"@{bot_username.lower()}":
+                return True
+
+    return False
+
+
+# ---------------- NORMAL MESSAGES ----------------
+
+async def handle_message(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    message = update.effective_message
+
+    if not should_reply(update):
         return
 
-    user_message = update.message.text.strip()
+    user_id = get_user_id(update)
 
-    if not user_message:
+    if not user_id:
         return
 
-    # Group privacy
-    if update.effective_chat.type in ("group", "supergroup"):
+    user_text = message.text.strip()
 
-        bot_username = context.bot.username or ""
+    if bot_username:
+        user_text = user_text.replace(
+            f"@{bot_username}", ""
+        ).strip()
 
-        mentioned = (
-            bot_username and
-            f"@{bot_username.lower()}" in user_message.lower()
-        )
+    if not user_text:
+        user_text = "Hello UBED"
 
-        replied = (
-            update.message.reply_to_message
-            and update.message.reply_to_message.from_user
-            and update.message.reply_to_message.from_user.id
-            == context.bot.id
-        )
+    answer = await ask_ubed(user_id, user_text)
 
-        named = "ubed" in user_message.lower()
+    await send_long_message(message, answer)
 
-        if not (mentioned or replied or named):
-            return
 
-    user_id = (
-        f"{update.effective_chat.id}:"
-        f"{update.effective_user.id}"
+# ---------------- STARTUP ----------------
+
+@app.on_event("startup")
+async def startup_event():
+    global telegram_app
+    global groq_client
+    global bot_username
+
+    if not TELEGRAM_BOT_TOKEN:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN missing")
+
+    if not GROQ_API_KEY:
+        raise RuntimeError("GROQ_API_KEY missing")
+
+    if not WEBHOOK_URL:
+        raise RuntimeError("WEBHOOK_URL missing")
+
+    if not WEBHOOK_SECRET:
+        raise RuntimeError("WEBHOOK_SECRET missing")
+
+    groq_client = Groq(api_key=GROQ_API_KEY)
+
+    telegram_app = (
+        Application.builder()
+        .token(TELEGRAM_BOT_TOKEN)
+        .build()
     )
 
-    await context.bot.send_chat_action(
-        chat_id=update.effective_chat.id,
-        action="typing"
-    )
+    telegram_app.add_handler(CommandHandler("start", start_command))
+    telegram_app.add_handler(CommandHandler("reset", reset_command))
+    telegram_app.add_handler(CommandHandler("clear", reset_command))
+    telegram_app.add_handler(CommandHandler("help", help_command))
+    telegram_app.add_handler(CommandHandler("about", about_command))
+    telegram_app.add_handler(CommandHandler("ping", ping_command))
+    telegram_app.add_handler(CommandHandler("model", model_command))
+    telegram_app.add_handler(CommandHandler("joke", joke_command))
+    telegram_app.add_handler(CommandHandler("roast", roast_command))
 
-    try:
-
-        answer = await asyncio.to_thread(
-            ask_ubed,
-            user_id,
-            user_message
+    telegram_app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            handle_message
         )
-
-        await update.message.reply_text(answer)
-
-    except Exception:
-
-        logger.exception("AI response error")
-
-        await update.message.reply_text(
-            "Oye, mere garage ka server khans raha hai! 😂 "
-            "Thodi der baad try kar."
-        )
-
-
-# =============== FLASK WEBHOOK ===============
-
-web = Flask(__name__)
-
-telegram_app = (
-    Application.builder()
-    .token(BOT_TOKEN)
-    .build()
-)
-
-telegram_app.add_handler(CommandHandler("start", start))
-telegram_app.add_handler(CommandHandler("reset", reset))
-telegram_app.add_handler(CommandHandler("model", model_command))
-
-telegram_app.add_handler(
-    MessageHandler(
-        filters.TEXT & ~filters.COMMAND,
-        handle_message
     )
-)
-
-
-@web.route("/", methods=["GET"])
-def home():
-    return "UBED Mechanic Bot is running! 🔧", 200
-
-
-@web.route("/telegram-webhook", methods=["POST"])
-async def telegram_webhook():
-
-    data = request.get_json(force=True)
-
-    update = Update.de_json(data, telegram_app.bot)
-
-    await telegram_app.process_update(update)
-
-    return "OK", 200
-
-
-# =============== SERVER START ===============
-
-async def main():
 
     await telegram_app.initialize()
     await telegram_app.start()
 
+    bot_info = await telegram_app.bot.get_me()
+    bot_username = bot_info.username or ""
+
+    webhook_address = f"{WEBHOOK_URL}/telegram-webhook"
+
     await telegram_app.bot.set_webhook(
-        url=f"{WEBHOOK_URL}/telegram-webhook",
-        allowed_updates=Update.ALL_TYPES,
-        drop_pending_updates=True
+        url=webhook_address,
+        secret_token=WEBHOOK_SECRET,
+        allowed_updates=["message"],
     )
 
-    from hypercorn.asyncio import serve
-    from hypercorn.config import Config
+    logger.info("UBED started successfully")
+    logger.info("Bot username: @%s", bot_username)
+    logger.info("Webhook: %s", webhook_address)
 
-    config = Config()
-    config.bind = [f"0.0.0.0:{PORT}"]
 
-    logger.info("UBED BOT STARTED!")
+# ---------------- WEBHOOK ----------------
 
-    await serve(web, config)
+@app.post("/telegram-webhook")
+async def telegram_webhook(request: Request):
+    if request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token"
+    ) != WEBHOOK_SECRET:
+        raise HTTPException(status_code=403, detail="Forbidden")
 
-    await telegram_app.stop()
-    await telegram_app.shutdown()
+    data = await request.json()
 
+    update = Update.de_json(
+        data,
+        telegram_app.bot
+    )
+
+    await telegram_app.process_update(update)
+
+    return {"ok": True}
+
+
+# ---------------- HEALTH CHECK ----------------
+
+@app.get("/")
+async def health():
+    return {
+        "status": "online",
+        "bot": "UBED",
+        "model": GROQ_MODEL
+    }
+
+
+# ---------------- SHUTDOWN ----------------
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    global telegram_app
+
+    if telegram_app:
+        await telegram_app.bot.delete_webhook()
+        await telegram_app.stop()
+        await telegram_app.shutdown()
+
+    logger.info("UBED stopped")
+
+
+# ---------------- RUN SERVER ----------------
 
 if __name__ == "__main__":
-    asyncio.run(main())
-    
+    import uvicorn
+
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=PORT
+    )
