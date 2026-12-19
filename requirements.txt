@@ -2,3 +2,7 @@ python-telegram-bot==21.10
 groq
 Flask[async]
 hypercorn
+python-telegram-bot==21.10
+groq
+fastapi
+uvicorn
