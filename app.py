@@ -22,7 +22,7 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
 
-MODEL = "llama-3.3-70b-versatile"
+MODEL = "openai/gpt-oss-120b"
 PORT = int(os.getenv("PORT", "10000"))
 
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
